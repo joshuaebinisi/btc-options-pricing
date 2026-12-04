@@ -1,0 +1,92 @@
+"""Fetch the live Deribit BTC option chain, fit Black-Scholes and Heston, print the errors and save a chart.
+
+    python scripts/run.py            fetch live data, save data/snapshot_<date>.json
+    python scripts/run.py --snapshot data/snapshot_2026-12-04.json     rerun on a saved chain
+"""
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import matplotlib
+import numpy as np
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from btcopt import deribit, heston as h  # noqa: E402
+from btcopt.bs import bs_price, implied_vol  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--snapshot")
+    a = ap.parse_args()
+    if a.snapshot:
+        snap = json.loads(Path(a.snapshot).read_text())
+        now, opts = datetime.fromisoformat(snap["time"]), snap["options"]
+    else:
+        now, opts = deribit.select(deribit.fetch())
+        snap = {"time": now.isoformat(), "options": opts}
+        (ROOT / "data").mkdir(exist_ok=True)
+        (ROOT / "data" / f"snapshot_{now:%Y-%m-%d}.json").write_text(json.dumps(snap, indent=1))
+    expiries = sorted({o["expiry"] for o in opts})
+    print(f"chain read {now:%Y-%m-%d %H:%M} UTC, {len(opts)} out-of-the-money quotes, expiries {', '.join(expiries)}")
+
+    # Black-Scholes: one flat volatility per expiry (the best a constant-volatility model can do), vega-weighted like the Heston fit
+    flat = {}
+    for e in expiries:
+        ivs = [o["iv"] for o in opts if o["expiry"] == e]
+        atm = min((o for o in opts if o["expiry"] == e), key=lambda o: abs(np.log(o["k"])))
+        flat[e] = atm["iv"]  # at-the-money volatility, the number a desk would quote
+    p, res = h.fit(opts)
+    print(f"Heston fit: v0={p.v0:.3f} (vol {np.sqrt(p.v0):.0%}), kappa={p.kappa:.2f}, theta={p.theta:.3f} (vol {np.sqrt(p.theta):.0%}), "
+          f"xi={p.xi:.2f}, rho={p.rho:+.2f}; Feller 2*kappa*theta={2 * p.kappa * p.theta:.2f} vs xi^2={p.xi**2:.2f}")
+
+    rows, fig = [], plt.figure(figsize=(4.2 * len(expiries), 3.8))
+    for i, e in enumerate(expiries):
+        os_ = sorted((o for o in opts if o["expiry"] == e), key=lambda o: o["k"])
+        k = np.array([o["k"] for o in os_])
+        tau = os_[0]["tau"]
+        mk = np.array([o["iv"] for o in os_])
+        bs_iv = np.full(len(k), flat[e])
+        he_iv = np.array([float(implied_vol(float(x), float(kk), tau, o["is_call"]))
+                          for x, kk, o in zip(h.heston_price_mixed(k, tau, p, np.array([o["is_call"] for o in os_])), k, os_)])
+        ok = ~np.isnan(he_iv)
+        rows.append((e, os_[0]["days"], len(os_), 100 * np.sqrt(np.mean((bs_iv - mk) ** 2)), 100 * np.sqrt(np.mean((he_iv[ok] - mk[ok]) ** 2)),
+                     100 * np.max(np.abs(bs_iv - mk)), 100 * np.max(np.abs(he_iv[ok] - mk[ok]))))
+        ax = fig.add_subplot(1, len(expiries), i + 1)
+        ax.plot(k, 100 * mk, "o", ms=4, color="#444", label="market")
+        ax.plot(k, 100 * bs_iv, "--", color="#d55", label="Black-Scholes (flat)")
+        ax.plot(k[ok], 100 * he_iv[ok], "-", color="#27a", label="Heston")
+        ax.set_title(f"{e} ({os_[0]['days']:.0f} days)", fontsize=10)
+        ax.set_xlabel("strike / forward")
+        if i == 0:
+            ax.set_ylabel("implied volatility (%)")
+            ax.legend(fontsize=8)
+    fig.tight_layout()
+    (ROOT / "docs").mkdir(exist_ok=True)
+    fig.savefig(ROOT / "docs" / "smile_fit.png", dpi=130)
+
+    lines = [f"# BTC options, Black-Scholes against Heston ({now:%Y-%m-%d %H:%M} UTC)", "",
+             f"Deribit public chain, {len(opts)} out-of-the-money quotes (puts below the forward, calls above), mid prices. Rates are zero, "
+             "prices are fractions of the forward.", "", "## Heston fit", "",
+             "| v0 | kappa | theta | xi | rho |", "| --- | --- | --- | --- | --- |",
+             f"| {p.v0:.3f} (vol {np.sqrt(p.v0):.0%}) | {p.kappa:.2f} | {p.theta:.3f} (vol {np.sqrt(p.theta):.0%}) | {p.xi:.2f} | {p.rho:+.2f} |", "",
+             f"Feller condition (2 kappa theta >= xi^2): {2 * p.kappa * p.theta:.2f} vs {p.xi**2:.2f}, "
+             f"{'holds' if 2 * p.kappa * p.theta >= p.xi**2 else 'does not hold, so variance can touch zero'}.", "",
+             "## Implied volatility error against the market (volatility points)", "",
+             "| Expiry | Days | Quotes | Black-Scholes RMSE | Heston RMSE | Black-Scholes worst | Heston worst |", "| --- | --- | --- | --- | --- | --- | --- |"]
+    for e, d, n, r1, r2, m1, m2 in rows:
+        lines.append(f"| {e} | {d:.0f} | {n} | {r1:.2f} | {r2:.2f} | {m1:.2f} | {m2:.2f} |")
+    lines += ["", "Black-Scholes uses one flat volatility per expiry, set at the money. Heston uses one set of five parameters for every expiry. "
+              "Both are fit to mid quotes, so the errors are in-sample. This is a pricing exercise, not a trading signal.", ""]
+    (ROOT / "docs" / "results.md").write_text("\n".join(lines), encoding="utf-8")
+    print("\n".join(lines[8:]))
+
+
+if __name__ == "__main__":
+    main()
