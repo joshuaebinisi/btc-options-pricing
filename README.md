@@ -54,6 +54,8 @@ python scripts/run.py --snapshot data/snapshot_2026-12-04.json
 python -m pytest
 ```
 
+The fit runs the least squares for Heston and Bates and then repeats it with each expiry held out, so a full run takes about five minutes. The tests take about twenty seconds.
+
 Data comes from Deribit's public API. No account, key or order endpoint is used.
 
 ## Tests
