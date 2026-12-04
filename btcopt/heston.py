@@ -32,6 +32,18 @@ class HestonParams:
         return cls(*[float(x) for x in a])
 
 
+@dataclass
+class BatesParams(HestonParams):
+    """Heston plus Merton jumps in the price. lam is the expected number of jumps a year, and each jump multiplies the price by
+    exp(J) with J normal(mu_j, sig_j squared). The jump drift is compensated so the forward stays a martingale."""
+    lam: float = 0.0
+    mu_j: float = 0.0
+    sig_j: float = 0.1
+
+    def as_array(self):
+        return np.array([self.v0, self.kappa, self.theta, self.xi, self.rho, self.lam, self.mu_j, self.sig_j])
+
+
 def char_fn(u, tau, p):
     """E[exp(i u ln(S_T / S_0))] using the 'little trap' form, which stays stable for long maturities."""
     u = np.asarray(u, complex)
@@ -41,7 +53,12 @@ def char_fn(u, tau, p):
     e = np.exp(-d * tau)
     c = (p.kappa * p.theta / p.xi**2) * ((b - d) * tau - 2.0 * np.log((1 - g * e) / (1 - g)))
     dd = ((b - d) / p.xi**2) * (1 - e) / (1 - g * e)
-    return np.exp(c + dd * p.v0)
+    out = np.exp(c + dd * p.v0)
+    lam = getattr(p, "lam", 0.0)
+    if lam:
+        kbar = np.exp(p.mu_j + 0.5 * p.sig_j**2) - 1.0
+        out = out * np.exp(lam * tau * (np.exp(1j * u * p.mu_j - 0.5 * p.sig_j**2 * u * u) - 1.0 - 1j * u * kbar))
+    return out
 
 
 def heston_call(k, tau, p):
@@ -66,9 +83,10 @@ def heston_iv(k, tau, p, is_call=True):
 
 
 BOUNDS = ([1e-4, 0.05, 1e-4, 0.05, -0.99], [4.0, 20.0, 4.0, 3.0, 0.99])
+BATES_BOUNDS = ([1e-4, 0.05, 1e-4, 0.05, -0.99, 0.0, -0.6, 0.01], [4.0, 20.0, 4.0, 3.0, 0.99, 20.0, 0.3, 0.8])
 
 
-def fit(options, start=None):
+def fit(options, start=None, jumps=False):
     """Fit the five Heston parameters to every option at once.
 
     `options` is a list of dicts with k (K / F), tau (years), is_call, price (fraction of F). The error is the price gap divided
@@ -82,21 +100,24 @@ def fit(options, start=None):
     w = 1.0 / np.maximum(bs_vega(k, tau, iv), 1e-6)
 
     def resid(a):
-        p = HestonParams.from_array(a)
+        p = (BatesParams if jumps else HestonParams).from_array(a)
         out = np.empty(len(px))
         for t in np.unique(tau):
             m = tau == t
             out[m] = heston_price_mixed(k[m], t, p, call[m])
         return (out - px) * w
 
+    cls, bounds = (BatesParams, BATES_BOUNDS) if jumps else (HestonParams, BOUNDS)
+    extra = [[2.0, -0.1, 0.15], [0.5, -0.2, 0.3], [5.0, -0.05, 0.1]] if jumps else [[], [], []]
     starts = [start.as_array()] if start is not None else [
-        [0.4, 2.0, 0.4, 1.0, -0.3], [0.2, 1.0, 0.3, 0.6, -0.5], [0.6, 4.0, 0.5, 1.5, 0.0]]
+        [0.4, 2.0, 0.4, 1.0, -0.3] + extra[0], [0.2, 1.0, 0.3, 0.6, -0.5] + extra[1], [0.6, 4.0, 0.5, 1.5, 0.0] + extra[2]]
+    scale = [0.2, 1.0, 0.2, 0.5, 0.3] + ([2.0, 0.1, 0.1] if jumps else [])
     best = None
     for s in starts:
-        r = least_squares(resid, np.clip(s, BOUNDS[0], BOUNDS[1]), bounds=BOUNDS, x_scale=[0.2, 1.0, 0.2, 0.5, 0.3], max_nfev=200)
+        r = least_squares(resid, np.clip(s, bounds[0], bounds[1]), bounds=bounds, x_scale=scale, max_nfev=300)
         if best is None or r.cost < best.cost:
             best = r
-    return HestonParams.from_array(best.x), best
+    return cls.from_array(best.x), best
 
 
 def heston_price_mixed(k, tau, p, is_call):
